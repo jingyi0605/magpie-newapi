@@ -2,13 +2,14 @@
 
 给 [magpie](https://usemagpie.ai) 用的 [New API](https://github.com/QuantumNous/new-api)（以及同源的 One API）供应商插件。
 
-把中转站的 **Base URL + API Key** 加成一个 magpie 账号，多个账号会自动汇成同一个模型池，由 magpie 做负载与故障切换；每个账号还能用可选的**系统访问令牌**读出钱包余额与订阅余量，显示在账号行、`magpie quota` 和网关的 `GET /v1/magpie/quotas` 里。
+把中转站的 **Base URL + API Key** 加成一个 magpie 账号，多个账号会自动汇成同一个模型池，由 magpie 做负载与故障切换；默认显示**当前 Key 的剩余额度**，也可以用可选的**系统访问令牌**切换查看账户钱包余额与订阅余量。支持 AI Toolbox 的渠道与账号界面。
 
 ## 功能
 
 - **一个账号 = 一个完整实例**：`Base URL + API Key`，可选再填一个**系统访问令牌**只用于查余额。
 - **多账号、同一模型池**：同一个 provider 下登录多次，每个账号用自己的 `baseURL + apiKey`，它们一起提供同一批模型，magpie 在它们之间路由；401 标记重登，限流/5xx 转到下一个。
-- **余额 / 订阅余量**：填了系统访问令牌就显示；不填就只做模型。
+- **单个 Key 的余额**：默认直接用当前 API Key 查询，不需要系统访问令牌；有限额 Key 显示剩余额度和使用比例，不限额 Key 显示 `Unlimited`。
+- **账户余额 / 订阅余量**：关闭「显示单个 Key 的余额」开关后，使用已保存的系统访问令牌查询。
 - **可选按站点分组**：选项里列出站点，每个站点变成独立 provider。
 
 ## 图标
@@ -53,7 +54,7 @@ magpie plugin add ~/Code/magpie-newapi
 | --- | --- | --- |
 | 1 | New API address | 站点地址，如 `https://api.example.com`（带不带 `/v1` 都行） |
 | 2 | API key | 这个实例的中转站 **`sk-…`** |
-| 3 | System access token | **可选**。填了才显示余额/订阅；留空只做模型 |
+| 3 | System access token | **可选**。只在查看账户总余额/订阅时需要；查询 Key 额度可留空 |
 | 4 | User id | 仅当第 3 项填了、且用的是**旧版访问令牌**时才出现 |
 
 所以一个账号 = `baseURL` + `API Key`（+ 可选访问令牌）。要加第二个实例，在同一个 New API 下再点「添加另一个 New API 账号」，填另一组即可（同一站点的另一把 Key，或另一个站点）。
@@ -63,10 +64,10 @@ magpie plugin add ~/Code/magpie-newapi
 命令行等价（每行一个答案，顺序同上）：
 
 ```bash
-# 只有模型
+# 模型 + 当前 Key 的额度
 printf 'https://站点\nsk-你的key\n\n\n' | magpie plugin login newapi
 
-# 带余额（第 3 行填访问令牌，第 4 行填 user id 或留空）
+# 另可查询账户钱包（第 3 行填访问令牌，第 4 行填 user id 或留空）
 printf 'https://站点\nsk-你的key\nnap_你的令牌\n\n' | magpie plugin login newapi
 ```
 
@@ -74,10 +75,14 @@ printf 'https://站点\nsk-你的key\nnap_你的令牌\n\n' | magpie plugin logi
 
 ## 余额和订阅怎么算
 
-- 余额：`GET /api/user/self` 的 `quota` ÷ `/api/status` 的 `quota_per_unit`，按站点货币符号显示。
-- 订阅：`GET /api/subscription/self`，每个仍在有效期内的订阅是一个窗口，显示「已用 / 总额」、百分比、下次重置时间；套餐名从 `/api/subscription/plans` 取。
+- **Key 余额（默认）**：以当前 Key 作为 Bearer 凭据调用 `GET /api/usage/token/`，使用 `data.total_available` ÷ `/api/status` 的 `quota_per_unit`。`total_available` 已是剩余额度，不再减去 `total_used`。
+- Key 的使用比例来自 `total_used / total_granted`，到期时间来自 `expires_at`；到期时间不是额度重置时间。不读取响应里可能存在的 `user_quota` 作为 Key 余额。
+- `unlimited_quota: true` 显示 `Unlimited`，表示 **Key 本身不限额**，实际调用仍受账户钱包、订阅和站点规则约束。
+- **账户钱包（关闭 Key 开关后）**：`GET /api/user/self` 的 `quota` ÷ `/api/status` 的 `quota_per_unit`，按站点货币符号显示。
+- **订阅（账户钱包模式）**：`GET /api/subscription/self`，每个仍在有效期内的订阅是一个窗口，显示「已用 / 总额」、百分比、下次重置时间；套餐名从 `/api/subscription/plans` 取。
 - 站点把货币符号设成 `¤` 这种占位符时，显示成 `$`。
-- **余额制站点只显示「余额」**，不画额度条：钱包没有上限，做成窗口会被 magpie 画成「剩余 100%」，那是假的。只有站点真的有订阅额度（`amount_total`）时才生成窗口。
+- **账户钱包没有额度条**；只有有限额 Key 或真实订阅额度才有使用比例。
+- Key 查询失败会显示错误，不会把账户总余额当作 Key 余额。如果旧站点不支持该接口，可手动关闭 Key 开关并使用系统访问令牌查看账户钱包。
 
 ## 一条记录还是多条记录？命名与模型组合
 
@@ -175,7 +180,7 @@ m provider test newapi <model>
 
 ## 已知限制
 
-- 余额/订阅只能通过**系统访问令牌**读取（个人设置 → 安全设置生成）；中转站 Key 本身不能读控制台接口。
+- 单 Key 额度需要站点支持 `/api/usage/token/`；账户钱包和订阅仍需要**系统访问令牌**（个人设置 → 安全设置生成）。
 - 站点如果只给“图片/嵌入”等非对话模型，那些模型会被过滤掉，不显示。
 - 旧版访问令牌查余额需要填 `User id`；新版 `nap_…` 令牌不需要。
 

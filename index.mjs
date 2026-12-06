@@ -4,14 +4,15 @@
 // from) speaks the OpenAI protocol on its relay endpoints and keeps a
 // dashboard API that reports a user's wallet balance and subscription amounts.
 // This plugin turns the site's relay keys into provider accounts, and reads
-// each account's balance / subscription through the site's dashboard.
+// each key's own quota, or the account's wallet / subscription on request.
 //
 // Three things the rest of magpie needs:
 //   - config:  declares the provider (models come from the accounts)
 //   - auth:    one sign-in = one instance (base URL + relay key). The account's
 //              dashboard login (username/password or an access token) is
 //              optional and only feeds balance / subscription.
-//   - usage:   the wallet balance and the active subscriptions' remaining amount
+//   - usage:   the key's remaining quota by default; optionally the wallet
+//              balance and the active subscriptions' remaining amount
 //
 // Every sign-in pools under the one "newapi" provider, so several instances
 // (keys on one site, or keys on several sites) jointly serve the same model
@@ -22,6 +23,7 @@
 // New API's own public endpoints are used:
 //   relay (the account's key):
 //     GET  /v1/models
+//     GET  /api/usage/token/
 //     POST /v1/chat/completions · /v1/messages · /v1/responses
 //   dashboard (username+password login, or a system access token):
 //     GET  /api/status
@@ -141,6 +143,7 @@ async function httpJson(base, path, { token, userId, body, method = "GET", heade
   if (!res.ok) {
     const why = data?.error?.message ?? data?.message ?? data?.error ?? (text.trim().slice(0, 200) || res.statusText)
     const err = new Error(`${res.status} ${why}`)
+    err.status = res.status
     if (markSignIn && res.status === 401) err.signIn = "expired"
     throw err
   }
@@ -369,14 +372,59 @@ function savedUserId(auth) {
   return v === undefined || v === null || String(v).trim() === "" ? undefined : v
 }
 
-// usageOf builds magpie's usage from the site's own replies.
-async function usageOf(client, id, auth, base) {
+// Match the plugin's existing wallet units and the site's currency symbol.
+async function quotaFormat(base) {
   const status = (await httpJson(base, "/api/status", { markSignIn: false }))?.data ?? {}
   const perUnit = num(status.quota_per_unit) > 0 ? status.quota_per_unit : 500000
   const rawSymbol = typeof status.custom_currency_symbol === "string" ? status.custom_currency_symbol : ""
   // "¤" is New API's generic placeholder; a plain "$" reads better than it
   const symbol = rawSymbol && rawSymbol !== "¤" ? rawSymbol : "$"
   const money = (units) => symbol + (Math.round((units / perUnit) * 100) / 100).toFixed(2)
+  return { perUnit, symbol, money }
+}
+
+// Only the relay key authenticates this read-only endpoint. In particular,
+// never use the dashboard token or the nested user_quota as the key's quota.
+async function keyUsageOf(auth, base) {
+  if (!auth.key) throw new Error("No API key saved with this account; sign in again")
+  const reply = await httpJson(base, "/api/usage/token/", { token: auth.key, markSignIn: false })
+  const data = reply?.data
+  const unlimited = data?.unlimited_quota === true
+  const remaining = num(data?.total_available)
+  if (!data || (!unlimited && remaining === undefined)) {
+    throw new Error("The site did not return this API key's remaining quota")
+  }
+
+  const out = {
+    plan: typeof data.name === "string" && data.name.trim() ? `API Key · ${data.name.trim()}` : "API Key",
+    windows: [],
+  }
+  const until = iso(data.expires_at)
+  if (until) out.until = until
+  if (unlimited) {
+    out.balance = "Unlimited"
+    return out
+  }
+
+  const { perUnit, symbol, money } = await quotaFormat(base)
+  out.balance = money(remaining)
+  const used = num(data.total_used)
+  const total = num(data.total_granted) ?? (used === undefined ? undefined : used + remaining)
+  if (used !== undefined && used >= 0 && total > 0) {
+    out.windows.push({
+      name: "API Key",
+      used: Math.min(100, Math.max(0, pct(used, total))),
+      amount: used / perUnit,
+      limit: total / perUnit,
+      unit: symbol,
+    })
+  }
+  return out
+}
+
+// Retain the wallet and subscription view as an explicit provider option.
+async function usageOf(client, id, auth, base) {
+  const { money } = await quotaFormat(base)
 
   // the optional access token (metadata.balanceToken) reads the dashboard; the
   // relay key (auth.key) only serves models and cannot read the console API
@@ -558,7 +606,7 @@ function placeholderModel(base) {
   return { id: PLACEHOLDER, name: PLACEHOLDER, api: { npm: CHAT, url: base ? base + "/v1" : "https://example.com/v1" } }
 }
 
-function hooks(client, id, site) {
+function hooks(client, id, site, magpie) {
   const baseOf = (auth) => site?.base ?? root(auth?.metadata?.baseURL)
 
   return {
@@ -583,6 +631,17 @@ function hooks(client, id, site) {
     },
     auth: {
       provider: id,
+      options: [
+        {
+          key: "key_balance",
+          label: "Show this API key's quota",
+          labels: { zh: "显示单个 Key 的余额" },
+          description: "Show this key's remaining quota. Turn off to show the account wallet and subscriptions using a system access token.",
+          descriptions: { zh: "默认显示当前 Key 的剩余额度；关闭后使用系统访问令牌查询账户总余额和订阅。不限额 Key 显示 Unlimited。" },
+          default: true,
+          placement: "top",
+        },
+      ],
       async loader(getAuth) {
         const auth = await getAuth()
         if (auth?.type !== "api" || !auth.key) return {}
@@ -610,8 +669,8 @@ function hooks(client, id, site) {
             {
               type: "password",
               key: "accessToken",
-              message: "System access token for balance / subscription (optional)",
-              placeholder: "nap_… or a legacy token; empty skips balance",
+              message: "System access token for account wallet / subscription (optional)",
+              placeholder: "Leave empty to query only this API key's quota",
             },
             {
               type: "text",
@@ -662,20 +721,32 @@ function hooks(client, id, site) {
           },
         },
       ],
-      // magpie's: the wallet balance and the subscriptions' remaining amount,
-      // read only when a system access token was saved
+      // Existing accounts automatically gain the key quota view; no sign-in
+      // or credential migration is needed. A refused key query must never be
+      // silently replaced by the wallet balance or invalidate relay sign-in.
       async usage(getAuth) {
         const auth = await getAuth()
         if (auth?.type !== "api") return { error: "not signed in" }
         const base = baseOf(auth)
         if (!base) return { error: "No New API address saved with this key; sign in again" }
         const user = label(auth, base)
-        if (!balanceTokenOf(auth)) return { user }
         await named(client, id, auth, base)
+        const showKey = magpie?.option?.(id, "key_balance") !== false
         try {
+          if (showKey) {
+            return { user, ...(await keyUsageOf(auth, base)) }
+          }
+          if (!balanceTokenOf(auth)) return { user, error: "A system access token is required for the account wallet; enable key quota to query with the API key", windows: [] }
           return { user, ...(await usageOf(client, id, auth, base)) }
         } catch (e) {
-          return { user, error: String(e?.message ?? e), windows: [], ...(e?.signIn ? { signIn: e.signIn } : {}) }
+          // Upstreams may echo credentials in their errors. Never surface
+          // those values through the quota UI or host logs.
+          let error = String(e?.message ?? e)
+          for (const secret of [auth.key, balanceTokenOf(auth)]) {
+            if (secret) error = error.split(secret).join("[redacted]")
+          }
+          if (showKey && (e?.status === 404 || e?.status === 405)) error = "This site does not support API key quota queries; turn off key quota to use an account wallet token"
+          return { user, error, windows: [], ...(e?.signIn ? { signIn: e.signIn } : {}) }
         }
       },
     },
@@ -719,17 +790,17 @@ function offered(sites, i) {
   return sites[i] ?? sites[0] ?? null
 }
 
-function providerFor(client, sites, i) {
+function providerFor(client, sites, i, magpie) {
   const site = offered(sites, i)
-  return hooks(client, site?.id ?? ID, site)
+  return hooks(client, site?.id ?? ID, site, magpie)
 }
 
-export async function NewapiPlugin({ client } = {}, options) {
-  return providerFor(client, sitesOf(options, false), 0)
+export async function NewapiPlugin({ client, magpie } = {}, options) {
+  return providerFor(client, sitesOf(options, false), 0, magpie)
 }
 
-const slot = (i) => async ({ client } = {}, options) => {
-  return providerFor(client, sitesOf(options, i === 0), i)
+const slot = (i) => async ({ client, magpie } = {}, options) => {
+  return providerFor(client, sitesOf(options, i === 0), i, magpie)
 }
 
 export const NewapiSite1 = slot(0)
@@ -752,6 +823,7 @@ export const _internal = {
   runtimeModel,
   fetchModels,
   usageOf,
+  keyUsageOf,
   balanceTokenOf,
   sitesOf,
   modelAllowed,

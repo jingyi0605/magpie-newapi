@@ -2,6 +2,7 @@
 // endpoints the plugin asks, with New API's shapes:
 //   GET  /v1/models
 //   GET  /api/status
+//   GET  /api/usage/token/
 //   GET  /api/user/login/encryption-key
 //   POST /api/user/login
 //   GET  /api/user/self
@@ -48,7 +49,22 @@ export function makeServer(overrides = {}) {
     if (url.pathname === "/api/status") {
       return send(200, {
         success: true,
-        data: { version: "0.9.0", quota_per_unit: QUOTA_PER_UNIT, display_in_currency: true, custom_currency_symbol: "$" },
+        data: { version: "0.9.0", quota_per_unit: QUOTA_PER_UNIT, display_in_currency: true, custom_currency_symbol: "$", ...state.siteStatus },
+      })
+    }
+
+    if (url.pathname === "/api/usage/token/") {
+      if (state.tokenError) return send(state.tokenError.status, state.tokenError.body)
+      if (bearer !== RELAY_KEY && bearer !== DISCOVERED_KEY) return send(401, { success: false, message: "invalid token" })
+      return send(200, {
+        code: true,
+        success: true,
+        data: state.tokenUsage ?? {
+          object: "token_usage", name: "Test key", unlimited_quota: false,
+          total_granted: bearer === DISCOVERED_KEY ? 1_750_000 : 5_000_000, total_used: 1_250_000,
+          total_available: bearer === DISCOVERED_KEY ? 500_000 : 3_750_000,
+          expires_at: 1_900_000_000,
+        },
       })
     }
 

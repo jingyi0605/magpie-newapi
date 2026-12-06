@@ -2,7 +2,9 @@ import { after, before, describe, it } from "node:test"
 import assert from "node:assert/strict"
 
 import { _internal, NewapiPlugin, NewapiSite1 } from "../index.mjs"
-import { makeServer, listen, RELAY_KEY, USER } from "./mock-server.mjs"
+import { makeServer, listen, RELAY_KEY, DISCOVERED_KEY, USER } from "./mock-server.mjs"
+
+const walletView = (s) => ({ ...s, magpie: { option: () => false } })
 
 // A fake magpie account store: the plugin's client.auth.set writes here, and a
 // getAuth helper reads the current account back, exactly as magpie scopes it.
@@ -92,9 +94,9 @@ describe("models hook", () => {
 })
 
 describe("usage hook", () => {
-  it("reads balance + subscription when an access token is saved", async () => {
+  it("reads balance + subscription when wallet view is selected", async () => {
     const s = store({ type: "api", key: RELAY_KEY, accountId: "acct", metadata: { baseURL: base, balanceToken: "dash-x", name: "acct" } })
-    const h = await NewapiPlugin(s)
+    const h = await NewapiPlugin(walletView(s))
     const u = await h.auth.usage(s.getAuth)
     assert.equal(u.error, undefined)
     assert.equal(u.user, "ada")
@@ -106,16 +108,20 @@ describe("usage hook", () => {
     assert.equal(win.used, 25)
   })
 
-  it("shows only the user name when no access token is saved", async () => {
+  it("reads the key quota without a system access token", async () => {
     const s = store({ type: "api", key: RELAY_KEY, metadata: { baseURL: base, name: "relay" } })
     const h = await NewapiPlugin(s)
     const u = await h.auth.usage(s.getAuth)
-    assert.deepEqual(u, { user: "relay" })
+    assert.equal(u.user, "relay")
+    assert.equal(u.balance, "$7.50")
+    assert.equal(u.plan, "API Key · Test key")
+    assert.deepEqual(u.windows, [{ name: "API Key", used: 25, amount: 2.5, limit: 10, unit: "$" }])
+    assert.equal(u.until, new Date(1_900_000_000 * 1000).toISOString())
   })
 
   it("surfaces a bad access token as an error, without leaking it", async () => {
     const s = store({ type: "api", key: RELAY_KEY, metadata: { baseURL: base, balanceToken: "wrong-token", name: "acct" } })
-    const h = await NewapiPlugin(s)
+    const h = await NewapiPlugin(walletView(s))
     const u = await h.auth.usage(s.getAuth)
     assert.ok(u.error)
     assert.ok(!String(u.error).includes("wrong-token"))
@@ -160,13 +166,137 @@ describe("sign-in (oauth auto callback)", () => {
   })
 })
 
+describe("per-key quota", () => {
+  async function query(overrides, run) {
+    const { server, state } = makeServer(overrides)
+    const url = await listen(server)
+    const s = store({ type: "api", key: RELAY_KEY, metadata: { baseURL: url, balanceToken: "dash-x", name: "account" } })
+    try {
+      const h = await NewapiPlugin(s)
+      await run(await h.auth.usage(s.getAuth), state, s, h, url)
+    } finally {
+      server.close()
+    }
+  }
+
+  it("uses each account's key even when the wallet credential is identical", async () => {
+    await query({}, async (u, state, s, h, url) => {
+      const otherStore = store({ type: "api", key: DISCOVERED_KEY, metadata: { baseURL: url, balanceToken: "dash-x" } })
+      const otherHooks = await NewapiPlugin(otherStore)
+      const other = await otherHooks.auth.usage(otherStore.getAuth)
+      assert.equal(u.balance, "$7.50")
+      assert.equal(other.balance, "$1.00")
+      const requests = state.requests.filter(r => r.path === "/api/usage/token/")
+      assert.deepEqual(requests.map(r => r.auth), [RELAY_KEY, DISCOVERED_KEY])
+      assert.ok(state.requests.every(r => !r.auth.startsWith("dash-")))
+      assert.ok(state.requests.every(r => !r.path.startsWith("/api/user/") && !r.path.startsWith("/api/subscription/")))
+      assert.equal(s.peek().key, RELAY_KEY)
+      assert.equal(s.peek().metadata.balanceToken, "dash-x")
+    })
+  })
+
+  it("unlimited keys have no invented monetary balance or quota bar", async () => {
+    await query({ tokenUsage: { unlimited_quota: true, total_available: 0, total_used: 100, expires_at: 0 } }, async (u) => {
+      assert.equal(u.balance, "Unlimited")
+      assert.deepEqual(u.windows, [])
+      assert.equal(u.until, undefined)
+    })
+  })
+
+  it("reports an exhausted key even when the account wallet still has credit", async () => {
+    await query({ tokenUsage: { unlimited_quota: false, total_available: 0, total_used: 500000, total_granted: 500000 } }, async (u) => {
+      assert.equal(u.balance, "$0.00")
+      assert.equal(u.windows[0].used, 100)
+    })
+  })
+
+  it("preserves zero balance on a key with no granted quota", async () => {
+    await query({ tokenUsage: { total_available: 0, total_used: 0, total_granted: 0 } }, async (u) => {
+      assert.equal(u.balance, "$0.00")
+      assert.deepEqual(u.windows, [])
+    })
+  })
+
+  it("handles overdrawn keys without an invalid percentage", async () => {
+    await query({ tokenUsage: { total_available: -500000, total_used: 1000000, total_granted: 500000 } }, async (u) => {
+      assert.equal(u.balance, "$-1.00")
+      assert.equal(u.windows[0].used, 100)
+    })
+  })
+
+  it("uses the site's quota unit and currency", async () => {
+    await query({ siteStatus: { quota_per_unit: 1000000, custom_currency_symbol: "¥" } }, async (u) => {
+      assert.equal(u.balance, "¥3.75")
+      assert.equal(u.windows[0].amount, 1.25)
+      assert.equal(u.windows[0].limit, 5)
+      assert.equal(u.windows[0].unit, "¥")
+    })
+  })
+
+  it("uses remaining quota as supplied, without subtracting usage twice", async () => {
+    await query({ tokenUsage: { total_available: 3750000, total_used: 1250000 } }, async (u) => {
+      assert.equal(u.balance, "$7.50")
+      assert.equal(u.windows[0].limit, 10)
+      assert.equal(u.windows[0].used, 25)
+    })
+  })
+
+  it("never substitutes a nested account wallet for a missing key balance", async () => {
+    await query({ tokenUsage: { user_quota: { total_available: 999000000 } } }, async (u) => {
+      assert.match(u.error, /remaining quota/)
+      assert.equal(u.balance, undefined)
+    })
+  })
+
+  for (const status of [401, 403, 404, 405, 429, 500]) {
+    it(`does not fall back to the wallet or expire sign-in after HTTP ${status}`, async () => {
+      await query({ tokenError: { status, body: { success: false, message: `rejected ${RELAY_KEY} dash-x` } } }, async (u, state) => {
+        assert.ok(u.error)
+        assert.ok(!u.error.includes(RELAY_KEY))
+        assert.ok(!u.error.includes("dash-x"))
+        assert.equal(u.balance, undefined)
+        assert.equal(u.signIn, undefined)
+        assert.deepEqual(u.windows, [])
+        assert.equal(state.requests.length, 1)
+      })
+    })
+  }
+
+  it("rejects success:false even with HTTP 200", async () => {
+    await query({ tokenError: { status: 200, body: { success: false, message: "token expired" } } }, async (u) => {
+      assert.match(u.error, /expired/)
+      assert.equal(u.balance, undefined)
+      assert.equal(u.signIn, undefined)
+    })
+  })
+
+  it("provides a default-on switch scoped to the configured provider", async () => {
+    const calls = []
+    const s = store({ type: "api", key: RELAY_KEY, metadata: { balanceToken: "dash-x" } })
+    const h = await NewapiSite1({ ...s, magpie: { option: (...args) => { calls.push(args); return false } } }, { sites: [{ id: "my-site", url: base }] })
+    assert.equal(h.auth.options[0].key, "key_balance")
+    assert.equal(h.auth.options[0].default, true)
+    const u = await h.auth.usage(s.getAuth)
+    assert.equal(u.balance, "$12.40")
+    assert.deepEqual(calls, [["my-site", "key_balance"]])
+  })
+
+  it("explains missing credentials when wallet view is explicitly chosen", async () => {
+    const s = store({ type: "api", key: RELAY_KEY, metadata: { baseURL: base } })
+    const h = await NewapiPlugin(walletView(s))
+    const u = await h.auth.usage(s.getAuth)
+    assert.match(u.error, /system access token/)
+    assert.equal(u.balance, undefined)
+  })
+})
+
 describe("balance-only sites", () => {
   it("reports balance and no window (no fake 100% bar)", async () => {
     const { server: s2 } = makeServer({ noSubs: true })
     const b2 = await listen(s2)
     try {
       const s = store({ type: "api", key: RELAY_KEY, metadata: { baseURL: b2, balanceToken: "dash-x" } })
-      const h = await NewapiPlugin(s)
+      const h = await NewapiPlugin(walletView(s))
       const u = await h.auth.usage(s.getAuth)
       assert.equal(u.balance, "$12.40")
       assert.deepEqual(u.windows, [])
@@ -282,14 +412,14 @@ describe("provider name and config", () => {
 })
 
 describe("account model", () => {
-  it("one account = baseURL + apiKey; access token only adds balance", async () => {
+  it("one account = baseURL + apiKey; default quota belongs to the key", async () => {
     // the relay key serves; the access token is separate from it
     const s = store({ type: "api", key: RELAY_KEY, metadata: { baseURL: base, balanceToken: "dash-x", name: "AICode" } })
     const h = await NewapiPlugin(s)
     const got = await h.provider.models({ models: {} }, { auth: s.peek() })
     assert.ok(Object.keys(got).length)
     const u = await h.auth.usage(s.getAuth)
-    assert.equal(u.balance, "$12.40")
+    assert.equal(u.balance, "$7.50")
     // auth.key is never overwritten by the access token
     assert.equal(s.peek().key, RELAY_KEY)
   })

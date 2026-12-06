@@ -2,13 +2,14 @@
 
 A [magpie](https://usemagpie.ai) provider plugin for [New API](https://github.com/QuantumNous/new-api) (and the One API family).
 
-Add a relay site's **Base URL + API key** as one magpie account; several accounts pool into one model family that magpie routes and fails over across. Each account can also carry an optional **system access token** to read its wallet balance and subscription remainder, shown on the account row, in `magpie quota`, and at the gateway's `GET /v1/magpie/quotas`.
+Add a relay site's **Base URL + API key** as one magpie account; several accounts pool into one model family that magpie routes and fails over across. The default quota view shows **this API key's remaining quota**. Turn off "Show this API key's quota" to use an optional **system access token** for the account wallet and subscriptions. Also supports AI Toolbox's provider accounts.
 
 ## Features
 
 - **One account = one complete instance** — `Base URL + API key`, plus an optional **system access token** used only for balance.
 - **Many instances, one model pool** — sign in many times under the one provider; each account keeps its own `baseURL + apiKey`; they jointly serve the same models. A 401 marks an account for re-login, a 429/5xx fails over to the next.
-- **Balance / subscription (optional)** — shown when a system access token is saved; otherwise it only serves models.
+- **Per-key quota (default)** — queries the current API key without a system access token; capped keys show remaining quota and usage, uncapped keys show `Unlimited`.
+- **Account wallet / subscription (optional)** — turn off the key quota switch to use a saved system access token.
 - **Group by site (optional)** — list sites in the plugin's options; each becomes its own provider, and can be limited to a subset of models.
 
 ## Icon
@@ -46,7 +47,7 @@ One method, **New API API key**, asking in this order:
 | --- | --- | --- |
 | 1 | New API address | the site, e.g. `https://api.example.com` (with or without `/v1`) |
 | 2 | API key | this instance's relay **`sk-…`** key |
-| 3 | System access token | **optional**; needed to show balance / subscription |
+| 3 | System access token | **optional**; only needed for account wallet / subscription, not key quota |
 | 4 | User id | only for a **legacy** access token |
 
 So an account is `baseURL` + `API Key` (+ optional access token). Add a second instance by adding another account under New API, with another `baseURL + API key` (another key on the same site, or another site).
@@ -54,17 +55,19 @@ So an account is `baseURL` + `API Key` (+ optional access token). Add a second i
 **Validated at sign-in**: the key is checked against `/v1/models`, the token against `/api/user/self`; a wrong credential fails immediately instead of saving a broken account.
 
 ```bash
-printf 'https://site\nsk-yourkey\n\n\n' | magpie plugin login newapi            # models only
-printf 'https://site\nsk-yourkey\nnap_yourtoken\n\n' | magpie plugin login newapi  # + balance
+printf 'https://site\nsk-yourkey\n\n\n' | magpie plugin login newapi            # models + key quota
+printf 'https://site\nsk-yourkey\nnap_yourtoken\n\n' | magpie plugin login newapi  # optional account wallet
 ```
 
 > It is an oauth method with an auto callback rather than an api method: magpie's api method always asks its key box *after* the prompts, so the natural order isn't possible there; oauth has no key box, and the callback validates and returns the key.
 
 ## What balance shows
 
-- Balance: `/api/user/self` `quota` ÷ `/api/status` `quota_per_unit`, prefixed with the site's currency symbol (`¤` shown as `$`).
-- Subscriptions: active rows from `/api/subscription/self`, each a window with used/total, percent, and next reset; titles from `/api/subscription/plans`.
-- **Balance-only sites show only the balance, with no quota bar**: a wallet has no cap, and drawing it as a window makes magpie show a fake "100% left". A window is created only when the site reports a real subscription amount (`amount_total`).
+- Key balance (default): `/api/usage/token/`, authenticated with the current relay key. Divide `data.total_available` by `/api/status` `quota_per_unit`; remaining quota already excludes usage. Never substitute `user_quota` or the account wallet for the key quota.
+- The key's window uses `total_used / total_granted`; `expires_at` is an expiry, not a reset. `unlimited_quota: true` displays `Unlimited` without an invented quota bar. An unlimited key is still constrained by its account wallet, subscription and site rules.
+- Wallet mode: `/api/user/self` `quota` divided by `quota_per_unit`, prefixed with the site's currency symbol (`¤` shown as `$`). Subscriptions come from `/api/subscription/self`, with titles from `/api/subscription/plans`.
+- A wallet has no cap and no quota bar. Only capped keys and real subscription amounts produce usage windows.
+- An unavailable or refused key quota endpoint returns an error without invalidating relay sign-in or silently falling back to the wallet. On older sites, turn off key quota and supply a system access token for wallet mode.
 
 ## One record or many? Naming and model combinations
 
@@ -139,7 +142,7 @@ m provider test newapi <model>
 
 ## Known limits
 
-- Balance / subscription can only be read with a **system access token** (Personal Settings → Security Settings); a relay key cannot call the console API.
+- Key quota requires `/api/usage/token/` support. Account wallet / subscription still requires a **system access token** (Personal Settings → Security Settings).
 - Models that only list non-chat endpoints (image / embeddings) are dropped.
 - A legacy access token needs the `user id` prompt filled; a new `nap_…` token does not.
 

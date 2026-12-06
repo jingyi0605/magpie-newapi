@@ -1,7 +1,7 @@
 {
   "name": "@jingyi0605/magpie-newapi",
   "version": "0.1.0",
-  "description": "Magpie provider plugin for New API / One API relay sites: base URL + API key instances pooling one model family, with wallet balance and subscription usage",
+  "description": "Magpie provider plugin for New API relay sites with per-key quota and optional account wallet / subscription usage",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
